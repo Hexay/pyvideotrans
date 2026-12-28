@@ -34,18 +34,23 @@ class OpenaiAPIRecogn(BaseRecogn):
         # 2027 年 2 月 26 日 后，openai不再支持 whisper-1,gpt-4o-transcribe,gpt-4o-mini-transcribe,gpt-4o-transcribe-diarize 以及时间戳功能，统一改为预先vad后分段转录为纯文本
         if _SNAPSHOT_SUFFIX.sub("", self.model_name or "") in _RETIRED_MODELS:
             self.model_name="gpt-transcribe"
+        # 已完成的片段，重试时跳过，避免重复计费
+        self._finished = set()
+
     @retry(retry=retry_if_not_exception_type(NO_RETRY_EXCEPT), stop=(stop_after_attempt(settings.get('retry_nums'))), wait=wait_fixed(5), before=before_log(logger, logging.INFO),after=after_log(logger, logging.INFO))
     def _exec(self) -> Union[List[SrtItem], None]:
         if self._exit(): return
         # 发送请求
         try:
-            raws = self.cut_audio()
+            raws = self.raws = self.raws or self.cut_audio()
             client = OpenAI(
                 api_key=params.get('openairecognapi_key', ''),
                 base_url=self.api_url,
                 http_client=httpx.Client(proxy=self.proxy_str or None)
             )
             for i, it in enumerate(raws):
+                if i in self._finished:
+                    continue
                 with open(it['filename'], 'rb') as file:
                     transcript = client.audio.transcriptions.create(
                         file=(os.path.basename(it['filename']), file.read()),
@@ -54,6 +59,8 @@ class OpenaiAPIRecogn(BaseRecogn):
                         extra_body=_extra_kwargs(self.detect_language),
                         response_format="json"
                     )
+                    if isinstance(getattr(transcript, 'text', None), str):
+                        self._finished.add(i)
                     if not hasattr(transcript, 'text') or not transcript.text or not transcript.text.strip():
                         continue
                     raws[i]['text'] = transcript.text
